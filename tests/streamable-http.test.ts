@@ -675,11 +675,21 @@ describe("sessions", () => {
       entered = resolve;
     });
     let disposed = 0;
+    let notifyDisposed!: () => void;
+    const factoryDisposed = new Promise<void>((resolve) => {
+      notifyDisposed = resolve;
+    });
     const handle = await createStreamableHttpServer({
       createServer: async () => {
         entered();
         await gate;
-        return { server: makeServer(), dispose: () => void (disposed += 1) };
+        return {
+          server: makeServer(),
+          dispose: () => {
+            disposed += 1;
+            notifyDisposed();
+          },
+        };
       },
       port: 0,
       token: TOKEN,
@@ -688,12 +698,14 @@ describe("sessions", () => {
     const pendingInit = raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody }).catch(
       () => undefined,
     );
-    await factoryEntered;
-    await handle.close();
-    expect(disposed).toBe(0);
-
-    release();
-    await pendingInit;
+    try {
+      await factoryEntered;
+      await handle.close();
+      expect(disposed).toBe(0);
+    } finally {
+      release();
+    }
+    await Promise.all([pendingInit, factoryDisposed]);
     expect(disposed).toBe(1);
   });
 
