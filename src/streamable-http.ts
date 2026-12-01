@@ -11,6 +11,7 @@
  * cross-site requests, cap the request body at 1 MiB, answer with JSON, and
  * cap and reap idle sessions.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
 import {
@@ -20,8 +21,15 @@ import {
   type ServerResponse,
 } from "node:http";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
+import {
+  isInitializeRequest,
+  isJSONRPCErrorResponse,
+  isJSONRPCRequest,
+  isJSONRPCResultResponse,
+  type JSONRPCMessage,
+  type RequestId,
+} from "@modelcontextprotocol/sdk/types.js";
 
 export const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 export const DEFAULT_MAX_SESSIONS = 128;
@@ -93,6 +101,8 @@ export interface StreamableHttpOptions {
   sessionIdleMs?: number;
   /** Let idle sessions expire with standalone SSE streams open. Defaults to false. */
   expireIdleSessionsWithOpenStreams?: boolean;
+  /** Deadline in milliseconds for an MCP POST after routing and access checks. Omit to disable. */
+  postTimeoutMs?: number;
   /** How long close() lets running calls finish before dropping connections. Defaults to 5 seconds. */
   shutdownTimeoutMs?: number;
 }
@@ -242,6 +252,105 @@ const sendJson = (
 
 const sendRpcError = (response: ServerResponse, status: number, message: string): void =>
   sendJson(response, status, { jsonrpc: "2.0", error: { code: -32603, message }, id: null });
+
+interface PostContext {
+  signal: AbortSignal;
+  transport: BoundedPostTransport;
+  pending: Set<RequestId>;
+}
+
+const postContext = new AsyncLocalStorage<PostContext>();
+
+/** Signal for the current opt-in HTTP POST handler. Combine it with the SDK handler signal as needed. */
+export const getStreamableHttpPostSignal = (): AbortSignal | undefined => postContext.getStore()?.signal;
+
+class BoundedPostTransport extends StreamableHTTPServerTransport {
+  closed = false;
+
+  trackPosts(): void {
+    const onmessage = this.onmessage;
+    this.onmessage = (message, extra) => {
+      const post = postContext.getStore();
+      if (post?.transport === this && isJSONRPCRequest(message)) post.pending.add(message.id);
+      onmessage?.(message, extra);
+    };
+  }
+
+  override async send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
+    const post = postContext.getStore();
+    if (post?.transport === this && (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message))) {
+      // The deadline has already accounted for this POST. A late handler must not
+      // send a second reply or interact with correlations in the shared transport.
+      if (post.signal.aborted) return;
+      await super.send(message, options);
+      if (message.id != null) post.pending.delete(message.id);
+      return;
+    }
+    await super.send(message, options);
+  }
+}
+
+const watchPost = (request: IncomingMessage, response: ServerResponse, timeoutMs: number) => {
+  const controller = new AbortController();
+  let context: PostContext | undefined;
+  let markInterrupted!: () => void;
+  const interrupted = new Promise<void>((resolve) => {
+    markInterrupted = resolve;
+  });
+  const abort = async (timedOut: boolean): Promise<void> => {
+    const message = timedOut ? "POST deadline exceeded" : "POST client disconnected";
+    controller.abort(new DOMException(message, timedOut ? "TimeoutError" : "AbortError"));
+    // The SDK owns JSON response and batch correlation. Settle each outstanding request
+    // through its public send() API, even if the client socket has already gone away.
+    const post = context;
+    try {
+      if (post && post.pending.size > 0) {
+        const ids = [...post.pending];
+        post.pending.clear();
+        if (!post.transport.closed) {
+          const results = await postContext.exit(() =>
+            Promise.allSettled(ids.map((id) =>
+              post.transport.send({ jsonrpc: "2.0", id, error: { code: -32000, message } }),
+            )),
+          );
+          if (!post.transport.closed && results.every((result) => result.status === "fulfilled")) return;
+        }
+      }
+      if (timedOut && !response.destroyed && !response.writableEnded) {
+        if (response.headersSent) response.destroy();
+        else sendJson(response, request.complete ? 504 : 408, { error: message }, { connection: "close" });
+      }
+    } finally {
+      markInterrupted();
+    }
+  };
+
+  const stop = () => {
+    clearTimeout(timer);
+    response.off("finish", stop);
+    response.off("close", onClose);
+  };
+  const onClose = () => {
+    stop();
+    if (!response.writableFinished && !controller.signal.aborted) void abort(false);
+  };
+  const timer = setTimeout(() => {
+    stop();
+    void abort(true);
+  }, timeoutMs);
+  timer.unref();
+  response.once("finish", stop);
+  response.once("close", onClose);
+
+  return {
+    signal: controller.signal,
+    async serve(transport: BoundedPostTransport, body: unknown): Promise<void> {
+      context = { signal: controller.signal, transport, pending: new Set() };
+      const handled = postContext.run(context, () => transport.handleRequest(request, response, body));
+      await Promise.race([handled, interrupted]);
+    },
+  };
+};
 
 const readJsonBody = async (request: IncomingMessage, maxBytes: number): Promise<unknown> => {
   const length = request.headers["content-length"];
@@ -409,6 +518,10 @@ export const createStreamableHttpServer = async (
   const shutdownMs = positiveInteger("shutdownTimeoutMs", options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS);
   const stateless = options.stateless ?? false;
   const expireIdleSessionsWithOpenStreams = options.expireIdleSessionsWithOpenStreams ?? false;
+  const postTimeoutMs = options.postTimeoutMs;
+  if (postTimeoutMs !== undefined && positiveInteger("postTimeoutMs", postTimeoutMs) > 2_147_483_647) {
+    throw new Error("postTimeoutMs must fit in a Node.js timer");
+  }
 
   const sessions = new Map<string, Session>();
   // Includes initializations in flight, so both capacity and shutdown cover them.
@@ -457,28 +570,29 @@ export const createStreamableHttpServer = async (
   // Slots reserved by sessions still being created, so concurrent initializations
   // cannot overshoot the cap while createServer is awaited.
   let pending = 0;
-  const openWithinCap = async (): Promise<Session | undefined> => {
+  const openWithinCap = async (signal?: AbortSignal): Promise<Session | undefined> => {
     // A session whose dispose() is still running holds its pool or client, so it counts too.
     if (resources.size + disposals.size + pending >= maxSessions) return undefined;
     pending += 1;
     try {
-      return await open();
+      return await open(signal);
     } finally {
       pending -= 1;
     }
   };
 
-  const open = async (): Promise<Session | undefined> => {
+  const open = async (signal?: AbortSignal): Promise<Session | undefined> => {
     const { server, dispose: extra } = unwrap(await options.createServer());
-    // close() snapshots the resources, so one finished after that must be released here.
-    if (closing) {
+    // A factory may resolve after shutdown has taken its snapshot or after the POST has ended.
+    if (closing || signal?.aborted) {
       await Promise.allSettled([
         Promise.resolve().then(() => server.close()),
         Promise.resolve().then(() => extra?.()),
       ]);
       return undefined;
     }
-    const transport = new StreamableHTTPServerTransport({
+    const TransportClass = postTimeoutMs === undefined ? StreamableHTTPServerTransport : BoundedPostTransport;
+    const transport = new TransportClass({
       sessionIdGenerator: stateless ? undefined : randomUUID,
       enableJsonResponse: true,
       onsessioninitialized: (id) => {
@@ -512,7 +626,9 @@ export const createStreamableHttpServer = async (
     // DELETE closes the transport without going through close() or the reaper, so the
     // custom dispose hook has to run from here too.
     const onclose = transport.onclose;
+    if (transport instanceof BoundedPostTransport) transport.trackPosts();
     transport.onclose = () => {
+      if (transport instanceof BoundedPostTransport) transport.closed = true;
       if (transport.sessionId) sessions.delete(transport.sessionId);
       void disposeWhenIdle(session);
       onclose?.();
@@ -546,7 +662,13 @@ export const createStreamableHttpServer = async (
     if (!allowed.includes(request.method ?? "")) {
       return sendJson(response, 405, { error: "Method not allowed" }, { allow: allowed.join(", ") });
     }
-    const body = request.method === "POST" ? await readJsonBody(request, maxBody) : undefined;
+    const activeCall = request.method === "POST";
+    const post = activeCall && postTimeoutMs !== undefined ? watchPost(request, response, postTimeoutMs) : undefined;
+    const body = activeCall ? await readJsonBody(request, maxBody) : undefined;
+    if (post?.signal.aborted) return;
+    const serve = (transport: StreamableHTTPServerTransport) => post && transport instanceof BoundedPostTransport
+      ? post.serve(transport, body)
+      : transport.handleRequest(request, response, body);
     // close() snapshots the resources; one created after that would never be disposed.
     if (closing) return unavailable(response);
 
@@ -560,16 +682,16 @@ export const createStreamableHttpServer = async (
         responseClosed = true;
         if (current) void disposeWhenIdle(current);
       });
-      const session = await openWithinCap();
-      if (!session) return unavailable(response);
+      const session = await openWithinCap(post?.signal);
+      if (!session) return post?.signal.aborted ? undefined : unavailable(response);
       current = session;
-      if (responseClosed) {
+      if (responseClosed || post?.signal.aborted) {
         await dispose(session);
         return;
       }
       session.active += 1;
       try {
-        await session.transport.handleRequest(request, response, body);
+        await serve(session.transport);
       } catch (error) {
         await dispose(session);
         throw error;
@@ -594,16 +716,15 @@ export const createStreamableHttpServer = async (
       response.once("close", () => {
         if (!response.writableFinished) abandoned = true;
       });
-      session = await openWithinCap();
-      if (!session) return unavailable(response);
+      session = await openWithinCap(post?.signal);
+      if (!session) return post?.signal.aborted ? undefined : unavailable(response);
       created = true;
-      if (abandoned) {
+      if (abandoned || post?.signal.aborted) {
         await dispose(session);
         return;
       }
     }
     session.lastUsed = Date.now();
-    const activeCall = request.method === "POST";
     if (activeCall) session.active += 1;
     if (request.method === "GET" && !expireIdleSessionsWithOpenStreams) {
       // A standalone SSE channel stays open with no POSTs. Count it until it closes so the
@@ -615,11 +736,11 @@ export const createStreamableHttpServer = async (
       });
     }
     try {
-      await session.transport.handleRequest(request, response, body);
+      await serve(session.transport);
     } finally {
       if (activeCall) session.active -= 1;
       session.lastUsed = Date.now();
-      if (created && (abandoned || !session.transport.sessionId)) await dispose(session);
+      if (created && (abandoned || post?.signal.aborted || !session.transport.sessionId)) await dispose(session);
     }
   };
 

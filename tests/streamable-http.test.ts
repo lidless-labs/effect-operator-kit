@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   DEFAULT_MAX_BODY_BYTES,
   createStreamableHttpServer,
+  getStreamableHttpPostSignal,
   isLoopbackHost,
   secretsEqual,
   type StreamableHttpHandle,
@@ -267,6 +268,11 @@ describe("configuration", () => {
         allowedOrigins: ["https://host/path"],
       }),
     ).rejects.toThrow(/exact origins/);
+  });
+
+  it.each([0, 1.5, Number.POSITIVE_INFINITY, 2_147_483_648])("rejects postTimeoutMs %s", async (postTimeoutMs) => {
+    await expect(createStreamableHttpServer({ createServer: makeServer, port: 0, postTimeoutMs }))
+      .rejects.toThrow(/postTimeoutMs/);
   });
 });
 
@@ -1257,6 +1263,188 @@ describe("sessions", () => {
     const res = await raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
     expect(res.status).toBe(500);
     expect(res.body).not.toContain("secret-detail");
+  });
+});
+
+it("settles an in-flight POST by its deadline when the client closes the session", async () => {
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
+  const handle = await start({
+    postTimeoutMs: 300,
+    createServer: () => {
+      const server = makeServer();
+      server.tool("wait", "Wait", {}, async () => {
+        entered.resolve();
+        await complete.promise;
+        return { content: [{ type: "text", text: "done" }] };
+      });
+      return server;
+    },
+  });
+
+  const init = await raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
+  const sessionHeaders = { ...jsonHeaders, "mcp-session-id": sessionIdOf(init) };
+  const client = new AbortController();
+  const pending = fetch(handle.url, {
+    method: "POST",
+    headers: sessionHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "wait" } }),
+    signal: client.signal,
+  });
+  void pending.catch(() => undefined);
+  try {
+    await Promise.race([entered.promise, pending.then(() => Promise.reject(new Error("POST finished before entry")))]);
+    const ended = await raw(handle, { method: "DELETE", headers: sessionHeaders });
+    expect(ended.status).toBe(200);
+    const response = await pending;
+    expect(response.status).toBe(504);
+    expect(await response.json()).toEqual({ error: "POST deadline exceeded" });
+  } finally {
+    complete.resolve();
+    client.abort();
+  }
+});
+
+describe.each([false, true])("POST lifetime (stateless: %s)", (stateless) => {
+  it.each(["timeout", "disconnect"])("cancels only the interrupted POST on %s", async (outcome) => {
+    const entered = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<AbortSignal>();
+    const complete = Promise.withResolvers<void>();
+    const unrelatedEntered = Promise.withResolvers<void>();
+    const finishUnrelated = Promise.withResolvers<void>();
+    const completed = { content: [{ type: "text" as const, text: "done" }] };
+    const handle = await start({
+      stateless,
+      postTimeoutMs: 500,
+      createServer: () => {
+        const server = makeServer();
+        server.tool("wait", "Wait", {}, async () => {
+          const signal = getStreamableHttpPostSignal()!;
+          signal.addEventListener("abort", () => aborted.resolve(signal), { once: true });
+          entered.resolve();
+          await complete.promise;
+          return completed;
+        });
+        server.tool("unrelated", "Wait for permission to finish", {}, async () => {
+          const signal = getStreamableHttpPostSignal()!;
+          unrelatedEntered.resolve();
+          await finishUnrelated.promise;
+          signal.throwIfAborted();
+          return completed;
+        });
+        return server;
+      },
+    });
+    const headers = { ...jsonHeaders } as Record<string, string>;
+    if (!stateless) {
+      const init = await raw(handle, { method: "POST", headers, body: initializeBody });
+      expect(init.status).toBe(200);
+      headers["mcp-session-id"] = sessionIdOf(init);
+    }
+    const call = (id: number, name: string) =>
+      JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name } });
+    const client = new AbortController();
+    const interrupted = fetch(handle.url, { method: "POST", headers, body: call(0, "wait"), signal: client.signal });
+    void interrupted.catch(() => undefined);
+    try {
+      await Promise.race([
+        entered.promise,
+        interrupted.then(() => {
+          throw new Error("POST finished before the tool started");
+        }),
+      ]);
+      // Give the second POST its own deadline with enough time to finish after the first.
+      if (outcome === "timeout") await new Promise((resolve) => setTimeout(resolve, 150));
+      const unrelated = raw(handle, { method: "POST", headers, body: call(2, "unrelated") });
+      await unrelatedEntered.promise;
+      if (outcome === "disconnect") client.abort();
+      const signal = await aborted.promise;
+      expect(signal.reason.name).toBe(outcome === "timeout" ? "TimeoutError" : "AbortError");
+      if (outcome === "timeout") {
+        const response = await interrupted;
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ id: 0, error: { message: "POST deadline exceeded" } });
+      } else {
+        await expect(interrupted).rejects.toMatchObject({ name: "AbortError" });
+      }
+      complete.resolve();
+      finishUnrelated.resolve();
+      const response = await unrelated;
+      expect(JSON.parse(response.body)).toMatchObject({ id: 2, result: completed });
+      const followup = await raw(handle, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+      });
+      expect(JSON.parse(followup.body)).toMatchObject({ id: 3, result: { tools: expect.any(Array) } });
+    } finally {
+      complete.resolve();
+      finishUnrelated.resolve();
+      client.abort();
+    }
+  });
+
+  it("bounds the response while a server factory is pending and disposes the late resource", async () => {
+    const release = Promise.withResolvers<void>();
+    const disposed = Promise.withResolvers<void>();
+    let first = true;
+    const handle = await start({
+      stateless,
+      postTimeoutMs: 100,
+      maxSessions: 1,
+      createServer: async () => {
+        if (!first) return makeServer();
+        first = false;
+        await release.promise;
+        return { server: makeServer(), dispose: () => disposed.resolve() };
+      },
+    });
+    const initialize = () => raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
+    try {
+      const response = await initialize();
+      expect(response.status).toBe(504);
+      expect(response.headers["mcp-session-id"]).toBeUndefined();
+    } finally {
+      release.resolve();
+    }
+    await disposed.promise;
+    expect((await initialize()).status).toBe(200);
+  });
+
+  it("preserves completed responses in a batch when an unfinished handler times out", async () => {
+    const handle = await start({
+      stateless,
+      postTimeoutMs: 150,
+      createServer: () => {
+        const server = makeServer();
+        server.tool("wait", "Wait for cancellation", {}, async () => {
+          const signal = getStreamableHttpPostSignal()!;
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+          signal.throwIfAborted();
+          return { content: [] };
+        });
+        return server;
+      },
+    });
+    const headers = { ...jsonHeaders } as Record<string, string>;
+    if (!stateless) {
+      const init = await raw(handle, { method: "POST", headers, body: initializeBody });
+      expect(init.status).toBe(200);
+      headers["mcp-session-id"] = sessionIdOf(init);
+    }
+    const response = await raw(handle, {
+      method: "POST",
+      headers,
+      body: JSON.stringify([
+        { jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "wait" } },
+        { jsonrpc: "2.0", id: "done", method: "ping" },
+      ]),
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body)).toMatchObject([
+      { id: 0, error: { message: "POST deadline exceeded" } },
+      { id: "done", result: {} },
+    ]);
   });
 });
 
