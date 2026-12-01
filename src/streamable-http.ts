@@ -82,6 +82,8 @@ export interface StreamableHttpOptions {
    * headers and does not answer preflight, so it serves non-browser MCP clients.
    */
   allowedOrigins?: readonly string[];
+  /** Match raw request targets and use the literal loopback and configured Host policy. */
+  requestMatching?: "exact";
   /** One server and transport per POST, no sessions. GET and DELETE answer 405. */
   stateless?: boolean;
   path?: string;
@@ -89,6 +91,8 @@ export interface StreamableHttpOptions {
   maxBodyBytes?: number;
   maxSessions?: number;
   sessionIdleMs?: number;
+  /** Let idle sessions expire with standalone SSE streams open. Defaults to false. */
+  expireIdleSessionsWithOpenStreams?: boolean;
   /** How long close() lets running calls finish before dropping connections. Defaults to 5 seconds. */
   shutdownTimeoutMs?: number;
 }
@@ -106,11 +110,14 @@ export interface StreamableHttpHandle {
   close(): Promise<void>;
 }
 
-const LOOPBACK_NAMES = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+const LOOPBACK_AUTHORITIES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const LOOPBACK_NAMES = new Set([...LOOPBACK_AUTHORITIES, "::1"]);
 const WILDCARD_HOSTS = new Set(["", "0.0.0.0", "::", "[::]"]);
 
 const stripBrackets = (host: string): string =>
   host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+
+const toAuthority = (host: string): string => (host.includes(":") ? `[${host}]` : host);
 
 /** True for localhost, 127.0.0.0/8, ::1 and ::ffff:127.0.0.0/8. */
 export const isLoopbackHost = (host: string): boolean => {
@@ -142,6 +149,7 @@ const bearerOf = (authorization: string | undefined): string =>
   authorization?.match(/^Bearer (.+)$/i)?.[1]?.trim() ?? "";
 
 const AUTHORITY = /^(\[[a-f\d:.]+\]|[a-z\d.-]+)(:\d+)?$/i;
+const EXACT_AUTHORITY = /^(\[[a-f\d:]+\]|[a-z\d.-]+)(:\d+)?$/i;
 
 interface HostRule {
   hostname: string;
@@ -184,13 +192,29 @@ const matchesHost = (headerValue: string | undefined, rules: readonly HostRule[]
   );
 };
 
-const matchesOrigin = (origin: string | undefined, allowed: ReadonlySet<string>): boolean => {
+const matchesExactHost = (host: string | undefined, configuredHost: string): boolean => {
+  if (!host || !EXACT_AUTHORITY.test(host)) return false;
+  try {
+    // The legacy policy compares the parsed hostname to the configured spelling and aliases.
+    const { hostname } = new URL(`http://${host}`);
+    return hostname === configuredHost || LOOPBACK_AUTHORITIES.has(hostname);
+  } catch {
+    return false;
+  }
+};
+
+const matchesOrigin = (
+  origin: string | undefined,
+  allowed: ReadonlySet<string>,
+  exactMatching: boolean,
+): boolean => {
   if (origin === undefined) return true;
   try {
     const url = new URL(origin);
     if (url.protocol !== "http:" && url.protocol !== "https:") return false;
     if (url.origin !== origin) return false;
-    return isLoopbackHost(url.hostname) || allowed.has(origin);
+    const loopback = exactMatching ? LOOPBACK_AUTHORITIES.has(url.hostname) : isLoopbackHost(url.hostname);
+    return loopback || allowed.has(origin);
   } catch {
     return false;
   }
@@ -262,6 +286,7 @@ interface ResolvedConfig {
   host: string;
   port: number;
   token: string;
+  exactHost: string | undefined;
   allowedHosts: HostRule[];
   allowedOrigins: Set<string>;
 }
@@ -311,9 +336,13 @@ const resolveConfig = (options: StreamableHttpOptions): ResolvedConfig => {
     }
   }
 
-  const rules: HostRule[] = [{ hostname: stripBrackets(host).toLowerCase(), port: undefined }];
-  if (rules[0]!.hostname.includes(":")) rules[0]!.hostname = canonicalHostname(`[${rules[0]!.hostname}]`);
-  for (const name of ["localhost", "127.0.0.1", "[::1]"]) rules.push({ hostname: name, port: undefined });
+  const authority = toAuthority(stripBrackets(host).toLowerCase());
+  const exactHost = options.requestMatching === "exact" ? authority : undefined;
+  const rules: HostRule[] = [];
+  if (exactHost === undefined) {
+    rules.push({ hostname: canonicalHostname(authority), port: undefined });
+    for (const name of LOOPBACK_AUTHORITIES) rules.push({ hostname: name, port: undefined });
+  }
   for (const entry of [...(options.allowedHosts ?? []), ...splitList(fromEnv("ALLOWED_HOSTS"))]) {
     const rule = parseHostRule(entry);
     if (!rule) throw new Error(`${label("ALLOWED_HOSTS")} has an invalid entry: ${entry}`);
@@ -334,7 +363,7 @@ const resolveConfig = (options: StreamableHttpOptions): ResolvedConfig => {
     allowedOrigins.add(origin);
   }
 
-  return { name: options.name ?? "mcp", host, port, token, allowedHosts: rules, allowedOrigins };
+  return { name: options.name ?? "mcp", host, port, token, exactHost, allowedHosts: rules, allowedOrigins };
 };
 
 // These limits protect memory and sessions. NaN or Infinity (an unparsed config value)
@@ -370,6 +399,8 @@ export const createStreamableHttpServer = async (
   options: StreamableHttpOptions,
 ): Promise<StreamableHttpHandle> => {
   const config = resolveConfig(options);
+  const { exactHost } = config;
+  const exactMatching = exactHost !== undefined;
   const path = options.path ?? "/mcp";
   const healthPath = options.healthPath ?? "/healthz";
   const maxBody = positiveInteger("maxBodyBytes", options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES);
@@ -377,6 +408,7 @@ export const createStreamableHttpServer = async (
   const idleMs = positiveInteger("sessionIdleMs", options.sessionIdleMs ?? DEFAULT_SESSION_IDLE_MS);
   const shutdownMs = positiveInteger("shutdownTimeoutMs", options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS);
   const stateless = options.stateless ?? false;
+  const expireIdleSessionsWithOpenStreams = options.expireIdleSessionsWithOpenStreams ?? false;
 
   const sessions = new Map<string, Session>();
   // Includes initializations in flight, so both capacity and shutdown cover them.
@@ -495,14 +527,13 @@ export const createStreamableHttpServer = async (
 
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (closing) return unavailable(response);
-    if (
-      !matchesHost(request.headers.host, config.allowedHosts) ||
-      !matchesOrigin(request.headers.origin, config.allowedOrigins)
-    ) {
+    const host = request.headers.host;
+    const hostAllowed = (exactMatching && matchesExactHost(host, exactHost)) || matchesHost(host, config.allowedHosts);
+    if (!hostAllowed || !matchesOrigin(request.headers.origin, config.allowedOrigins, exactMatching)) {
       return sendJson(response, 403, { error: "Forbidden" });
     }
-    const target = originFormPath(request.url);
-    if (target === undefined) return sendJson(response, 400, { error: "Bad request" });
+    const target = exactMatching ? request.url : originFormPath(request.url);
+    if (!exactMatching && target === undefined) return sendJson(response, 400, { error: "Bad request" });
     if (request.method === "GET" && target === healthPath) {
       return sendJson(response, 200, { status: "ok" });
     }
@@ -574,7 +605,7 @@ export const createStreamableHttpServer = async (
     session.lastUsed = Date.now();
     const activeCall = request.method === "POST";
     if (activeCall) session.active += 1;
-    if (request.method === "GET") {
+    if (request.method === "GET" && !expireIdleSessionsWithOpenStreams) {
       // A standalone SSE channel stays open with no POSTs. Count it until it closes so the
       // idle reaper does not dispose a session that is still in use.
       session.streams += 1;
@@ -640,14 +671,16 @@ export const createStreamableHttpServer = async (
   }, Math.min(60_000, Math.max(10, idleMs)));
   reaper.unref();
 
-  const boundHost = address.address.includes(":") ? `[${address.address}]` : address.address;
-  // A configured DNS name resolves to this address, and the URL handed back uses the address.
-  config.allowedHosts.push({ hostname: canonicalHostname(boundHost.toLowerCase()), port: undefined });
+  const boundHost = toAuthority(address.address);
+  if (!exactMatching) {
+    // A configured DNS name resolves to this address, and the URL handed back uses the address.
+    config.allowedHosts.push({ hostname: canonicalHostname(boundHost.toLowerCase()), port: undefined });
+  }
   let closePromise: Promise<void> | undefined;
   return {
     host: address.address,
     port: address.port,
-    url: `http://${boundHost}:${address.port}${path}`,
+    url: `http://${exactHost ?? boundHost}:${address.port}${path}`,
     close() {
       closePromise ??= (async () => {
         closing = true;
