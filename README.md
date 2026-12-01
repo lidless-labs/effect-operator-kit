@@ -82,3 +82,15 @@ It binds loopback by default and refuses a wildcard bind. A bearer token (32 cha
 Set `requestMatching: "exact"` to match the raw HTTP request target against `path` and `healthPath`. A query string or a different spelling of the path yields a 404 unless it is part of the configured target. This mode accepts Host authorities whose parsed hostname matches the configured bind host or one of `localhost`, `127.0.0.1`, and `[::1]`. The configured hostname is lowercased for comparison, and the returned URL uses it. Origin headers must equal their canonical HTTP(S) origin and use one of those three loopback names. Explicit `allowedHosts` and `allowedOrigins` still extend these rules, including entries read through `envPrefix`.
 
 By default, an open SSE stream keeps its session alive, and disconnecting restarts the idle clock. Set `expireIdleSessionsWithOpenStreams: true` to allow expiry while a stream is open. In this mode, starting and completing the SSE request both count as activity. Active POST calls keep their sessions alive in both modes.
+
+Set `postTimeoutMs` to a positive integer up to `2_147_483_647` to limit each MCP POST. The timer starts after routing and access checks, before body reading, and includes asynchronous server setup and handler work. A timeout before dispatch returns HTTP 408 for an incomplete upload or 504 for a complete upload. After dispatch, outstanding calls receive JSON-RPC errors with their original IDs through the SDK's JSON response. Each POST has its own deadline, including concurrent calls in the same session.
+
+Import `getStreamableHttpPostSignal` from the same entry point. Inside an SDK request handler, combine the POST signal with the SDK's cancellation signal before passing it downstream.
+
+```ts
+const postSignal = getStreamableHttpPostSignal();
+const signal = postSignal ? AbortSignal.any([extra.signal, postSignal]) : extra.signal;
+signal.throwIfAborted();
+```
+
+With `postTimeoutMs` configured, the POST signal aborts with a `TimeoutError` on expiry or an `AbortError` on disconnect. Handler cleanup depends on downstream code honoring the signal. The kit disposes a pending factory's resources once the factory finishes. The app must independently bound payload sizes and synchronous processing because the timer runs only when the Node.js event loop regains control.
