@@ -665,6 +665,38 @@ describe("sessions", () => {
     expect(disposed).toBe(1);
   });
 
+  it("cleans up a factory that settles after close() reaches its deadline", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const factoryEntered = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let disposed = 0;
+    const handle = await createStreamableHttpServer({
+      createServer: async () => {
+        entered();
+        await gate;
+        return { server: makeServer(), dispose: () => void (disposed += 1) };
+      },
+      port: 0,
+      token: TOKEN,
+      shutdownTimeoutMs: 20,
+    });
+    const pendingInit = raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody }).catch(
+      () => undefined,
+    );
+    await factoryEntered;
+    await handle.close();
+    expect(disposed).toBe(0);
+
+    release();
+    await pendingInit;
+    expect(disposed).toBe(1);
+  });
+
   it("still disposes and closes when server.close() throws synchronously", async () => {
     let disposed = 0;
     const handle = await createStreamableHttpServer({

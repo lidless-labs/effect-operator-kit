@@ -97,6 +97,12 @@ export interface StreamableHttpHandle {
   host: string;
   port: number;
   url: string;
+  /**
+   * Stop accepting requests and wait up to `shutdownTimeoutMs` for active work.
+   * If a `createServer()` factory is still pending when that deadline expires,
+   * `close()` can resolve first; the server and its resources are closed and
+   * disposed asynchronously when the factory later settles.
+   */
   close(): Promise<void>;
 }
 
