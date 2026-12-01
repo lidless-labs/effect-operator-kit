@@ -255,7 +255,7 @@ const sendRpcError = (response: ServerResponse, status: number, message: string)
 
 interface PostContext {
   signal: AbortSignal;
-  transport: StreamableHTTPServerTransport;
+  transport: BoundedPostTransport;
   pending: Set<RequestId>;
 }
 
@@ -265,6 +265,8 @@ const postContext = new AsyncLocalStorage<PostContext>();
 export const getStreamableHttpPostSignal = (): AbortSignal | undefined => postContext.getStore()?.signal;
 
 class BoundedPostTransport extends StreamableHTTPServerTransport {
+  closed = false;
+
   trackPosts(): void {
     const onmessage = this.onmessage;
     this.onmessage = (message, extra) => {
@@ -305,14 +307,16 @@ const watchPost = (request: IncomingMessage, response: ServerResponse, timeoutMs
       if (post && post.pending.size > 0) {
         const ids = [...post.pending];
         post.pending.clear();
-        const results = await postContext.exit(() =>
-          Promise.allSettled(ids.map((id) =>
-            post.transport.send({ jsonrpc: "2.0", id, error: { code: -32000, message } }),
-          )),
-        );
-        if (results.every((result) => result.status === "fulfilled")) return;
+        if (!post.transport.closed) {
+          const results = await postContext.exit(() =>
+            Promise.allSettled(ids.map((id) =>
+              post.transport.send({ jsonrpc: "2.0", id, error: { code: -32000, message } }),
+            )),
+          );
+          if (!post.transport.closed && results.every((result) => result.status === "fulfilled")) return;
+        }
       }
-      if (timedOut && !response.destroyed && !response.writableFinished) {
+      if (timedOut && !response.destroyed && !response.writableEnded) {
         if (response.headersSent) response.destroy();
         else sendJson(response, request.complete ? 504 : 408, { error: message }, { connection: "close" });
       }
@@ -340,7 +344,7 @@ const watchPost = (request: IncomingMessage, response: ServerResponse, timeoutMs
 
   return {
     signal: controller.signal,
-    async serve(transport: StreamableHTTPServerTransport, body: unknown): Promise<void> {
+    async serve(transport: BoundedPostTransport, body: unknown): Promise<void> {
       context = { signal: controller.signal, transport, pending: new Set() };
       const handled = postContext.run(context, () => transport.handleRequest(request, response, body));
       await Promise.race([handled, interrupted]);
@@ -624,6 +628,7 @@ export const createStreamableHttpServer = async (
     const onclose = transport.onclose;
     if (transport instanceof BoundedPostTransport) transport.trackPosts();
     transport.onclose = () => {
+      if (transport instanceof BoundedPostTransport) transport.closed = true;
       if (transport.sessionId) sessions.delete(transport.sessionId);
       void disposeWhenIdle(session);
       onclose?.();
@@ -661,7 +666,7 @@ export const createStreamableHttpServer = async (
     const post = activeCall && postTimeoutMs !== undefined ? watchPost(request, response, postTimeoutMs) : undefined;
     const body = activeCall ? await readJsonBody(request, maxBody) : undefined;
     if (post?.signal.aborted) return;
-    const serve = (transport: StreamableHTTPServerTransport) => post
+    const serve = (transport: StreamableHTTPServerTransport) => post && transport instanceof BoundedPostTransport
       ? post.serve(transport, body)
       : transport.handleRequest(request, response, body);
     // close() snapshots the resources; one created after that would never be disposed.

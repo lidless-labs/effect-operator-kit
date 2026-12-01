@@ -83,7 +83,7 @@ Set `requestMatching: "exact"` to match the raw HTTP request target against `pat
 
 By default, an open SSE stream keeps its session alive, and disconnecting restarts the idle clock. Set `expireIdleSessionsWithOpenStreams: true` to allow expiry while a stream is open. In this mode, starting and completing the SSE request both count as activity. Active POST calls keep their sessions alive in both modes.
 
-Set `postTimeoutMs` to a positive integer up to `2_147_483_647` to limit each MCP POST. The timer starts after routing and access checks, before body reading, and includes asynchronous server setup and handler work. A timeout before dispatch returns HTTP 408 for an incomplete upload or 504 for a complete upload. After dispatch, outstanding calls receive JSON-RPC errors with their original IDs through the SDK's JSON response. Each POST has its own deadline, including concurrent calls in the same session.
+Set `postTimeoutMs` to a positive integer up to `2_147_483_647` to limit each MCP POST. The timer starts after routing and access checks, before body reading, and includes asynchronous server setup and handler work. A timeout before dispatch returns HTTP 408 for an incomplete upload or 504 for a complete upload. After dispatch, outstanding calls receive JSON-RPC errors with their original IDs through the SDK's JSON response. Each POST has its own deadline, including concurrent calls in the same session. If the session has already closed and the SDK cannot deliver a reply, the POST returns HTTP 504 by its deadline.
 
 Import `getStreamableHttpPostSignal` from the same entry point. Inside an SDK request handler, combine the POST signal with the SDK's cancellation signal before passing it downstream.
 

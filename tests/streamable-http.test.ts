@@ -1266,6 +1266,45 @@ describe("sessions", () => {
   });
 });
 
+it("settles an in-flight POST by its deadline when the client closes the session", async () => {
+  const entered = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
+  const handle = await start({
+    postTimeoutMs: 300,
+    createServer: () => {
+      const server = makeServer();
+      server.tool("wait", "Wait", {}, async () => {
+        entered.resolve();
+        await complete.promise;
+        return { content: [{ type: "text", text: "done" }] };
+      });
+      return server;
+    },
+  });
+
+  const init = await raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
+  const sessionHeaders = { ...jsonHeaders, "mcp-session-id": sessionIdOf(init) };
+  const client = new AbortController();
+  const pending = fetch(handle.url, {
+    method: "POST",
+    headers: sessionHeaders,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "wait" } }),
+    signal: client.signal,
+  });
+  void pending.catch(() => undefined);
+  try {
+    await Promise.race([entered.promise, pending.then(() => Promise.reject(new Error("POST finished before entry")))]);
+    const ended = await raw(handle, { method: "DELETE", headers: sessionHeaders });
+    expect(ended.status).toBe(200);
+    const response = await pending;
+    expect(response.status).toBe(504);
+    expect(await response.json()).toEqual({ error: "POST deadline exceeded" });
+  } finally {
+    complete.resolve();
+    client.abort();
+  }
+});
+
 describe.each([false, true])("POST lifetime (stateless: %s)", (stateless) => {
   it.each(["timeout", "disconnect"])("cancels only the interrupted POST on %s", async (outcome) => {
     const entered = Promise.withResolvers<void>();
