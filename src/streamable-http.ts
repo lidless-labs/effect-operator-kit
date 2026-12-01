@@ -23,6 +23,7 @@ import {
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { Transport, TransportSendOptions } from "@modelcontextprotocol/sdk/shared/transport.js";
 import {
+  CancelledNotificationSchema,
   isInitializeRequest,
   isJSONRPCErrorResponse,
   isJSONRPCRequest,
@@ -92,6 +93,8 @@ export interface StreamableHttpOptions {
   allowedOrigins?: readonly string[];
   /** Match raw request targets and use the literal loopback and configured Host policy. */
   requestMatching?: "exact";
+  /** Use exact matching, require a bearer token, and return plain-text HTTP errors. */
+  requestProfile?: "strict";
   /** One server and transport per POST, no sessions. GET and DELETE answer 405. */
   stateless?: boolean;
   path?: string;
@@ -155,8 +158,10 @@ const digest = (value: string): Buffer => createHash("sha256").update(value).dig
 export const secretsEqual = (a: string, b: string): boolean =>
   timingSafeEqual(digest(a), digest(b));
 
-const bearerOf = (authorization: string | undefined): string =>
-  authorization?.match(/^Bearer (.+)$/i)?.[1]?.trim() ?? "";
+const bearerOf = (authorization: string | undefined, strict: boolean): string => {
+  const supplied = authorization?.match(/^Bearer (.+)$/i)?.[1] ?? "";
+  return strict ? supplied : supplied.trim();
+};
 
 const AUTHORITY = /^(\[[a-f\d:.]+\]|[a-z\d.-]+)(:\d+)?$/i;
 const EXACT_AUTHORITY = /^(\[[a-f\d:]+\]|[a-z\d.-]+)(:\d+)?$/i;
@@ -253,106 +258,194 @@ const sendJson = (
 const sendRpcError = (response: ServerResponse, status: number, message: string): void =>
   sendJson(response, status, { jsonrpc: "2.0", error: { code: -32603, message }, id: null });
 
-interface PostContext {
-  signal: AbortSignal;
-  transport: BoundedPostTransport;
-  pending: Set<RequestId>;
+type SendHttpError = (response: ServerResponse, status: number, message: string, headers?: Record<string, string>) => void;
+
+/** The time and cancellation shared by an opt-in HTTP POST and its current SDK call. */
+export interface StreamableHttpPostBudget {
+  readonly signal: AbortSignal;
+  /** Milliseconds left on the POST's monotonic deadline. Returns 0 after interruption. */
+  remainingMs(): number;
 }
 
-const postContext = new AsyncLocalStorage<PostContext>();
+interface PostContext extends StreamableHttpPostBudget {
+  transport: BoundedPostTransport;
+  pending: Map<RequestId, PostCall>;
+}
 
-/** Signal for the current opt-in HTTP POST handler. Combine it with the SDK handler signal as needed. */
-export const getStreamableHttpPostSignal = (): AbortSignal | undefined => postContext.getStore()?.signal;
+interface PostCall {
+  post: PostContext;
+  id: RequestId;
+  initialize: boolean;
+  controller: AbortController;
+  budget: StreamableHttpPostBudget;
+}
+
+const postContext = new AsyncLocalStorage<{ post: PostContext; call?: PostCall }>();
+
+/** POST-wide signal for the current opt-in HTTP handler. */
+export const getStreamableHttpPostSignal = (): AbortSignal | undefined => postContext.getStore()?.post.signal;
+
+/** Includes explicit cancellation of the current call, when called from an SDK request handler. */
+export const getStreamableHttpPostBudget = (): StreamableHttpPostBudget | undefined => {
+  return postContext.getStore()?.call?.budget;
+};
 
 class BoundedPostTransport extends StreamableHTTPServerTransport {
   closed = false;
+  private readonly calls = new Map<RequestId, PostCall>();
 
   trackPosts(): void {
     const onmessage = this.onmessage;
     this.onmessage = (message, extra) => {
-      const post = postContext.getStore();
-      if (post?.transport === this && isJSONRPCRequest(message)) post.pending.add(message.id);
+      const post = postContext.getStore()?.post;
+      if (post?.transport !== this) return onmessage?.(message, extra);
+      if (isJSONRPCRequest(message)) {
+        const controller = new AbortController();
+        const signal = AbortSignal.any([post.signal, controller.signal]);
+        const call: PostCall = {
+          post, id: message.id, initialize: isInitializeRequest(message), controller,
+          budget: { signal, remainingMs: () => signal.aborted ? 0 : post.remainingMs() },
+        };
+        post.pending.set(call.id, call);
+        this.calls.set(call.id, call);
+        // A deadline can pass during the SDK's own request setup, before it calls onmessage.
+        if (post.signal.aborted) {
+          void this.settle(call, post.signal.reason.message).catch(() => {});
+        } else if (post.remainingMs() > 0) {
+          postContext.run({ post, call }, () => onmessage?.(message, extra));
+        }
+        return;
+      }
+      if ("method" in message && message.method === "notifications/cancelled") {
+        const notice = CancelledNotificationSchema.safeParse(message);
+        if (notice.success && notice.data.params.requestId !== undefined) {
+          const call = this.calls.get(notice.data.params.requestId);
+          // The protocol prohibits cancelling initialization.
+          if (call?.initialize) return;
+          if (call && call.post.remainingMs() > 0) {
+            // The SDK handles its own signal. The kit signal covers all request IDs and
+            // settling via send() lets the SDK retain completed siblings in the batch.
+            call.controller.abort(new DOMException("Request cancelled", "AbortError"));
+            void this.settle(call, "Request cancelled").catch(() => {});
+          }
+        }
+      }
       onmessage?.(message, extra);
     };
   }
 
+  private forget(call: PostCall): void {
+    call.post.pending.delete(call.id);
+    if (this.calls.get(call.id) === call) this.calls.delete(call.id);
+  }
+
+  async settle(call: PostCall, message: string): Promise<void> {
+    this.forget(call);
+    await super.send({ jsonrpc: "2.0", id: call.id, error: { code: -32000, message } });
+  }
+
   override async send(message: JSONRPCMessage, options?: TransportSendOptions): Promise<void> {
-    const post = postContext.getStore();
-    if (post?.transport === this && (isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message))) {
-      // The deadline has already accounted for this POST. A late handler must not
-      // send a second reply or interact with correlations in the shared transport.
-      if (post.signal.aborted) return;
-      await super.send(message, options);
-      if (message.id != null) post.pending.delete(message.id);
+    const context = postContext.getStore();
+    if (context?.post.transport !== this) return super.send(message, options);
+    const { post, call: currentCall } = context;
+    if (currentCall?.budget.signal.aborted || post.remainingMs() === 0) return;
+    if (!(isJSONRPCResultResponse(message) || isJSONRPCErrorResponse(message)) || message.id == null) {
+      return super.send(message, options);
+    }
+
+    const call = post.pending.get(message.id);
+    if (!call || (currentCall && currentCall !== call)) return;
+    let prepared: JSONRPCMessage;
+    try {
+      // Take a JSON snapshot so getters, toJSON and result processing run before the
+      // deadline check. The SDK still owns correlation and the final wire format.
+      const snapshot: unknown = JSON.parse(JSON.stringify(message));
+      if (!(isJSONRPCResultResponse(snapshot) || isJSONRPCErrorResponse(snapshot)) || snapshot.id !== call.id) {
+        throw new TypeError("Invalid JSON-RPC reply");
+      }
+      prepared = snapshot;
+    } catch {
+      if (post.remainingMs() > 0) await this.settle(call, "Response could not be serialized");
       return;
     }
-    await super.send(message, options);
+    if (post.remainingMs() === 0 || call.budget.signal.aborted) return;
+    await super.send(prepared, options);
+    this.forget(call);
   }
 }
 
-const watchPost = (request: IncomingMessage, response: ServerResponse, timeoutMs: number) => {
+const watchPost = (
+  request: IncomingMessage,
+  response: ServerResponse,
+  timeoutMs: number,
+  sendHttpError: SendHttpError,
+) => {
+  const deadline = performance.now() + timeoutMs;
   const controller = new AbortController();
   let context: PostContext | undefined;
   let markInterrupted!: () => void;
   const interrupted = new Promise<void>((resolve) => {
     markInterrupted = resolve;
   });
-  const abort = async (timedOut: boolean): Promise<void> => {
-    const message = timedOut ? "POST deadline exceeded" : "POST client disconnected";
-    controller.abort(new DOMException(message, timedOut ? "TimeoutError" : "AbortError"));
-    // The SDK owns JSON response and batch correlation. Settle each outstanding request
-    // through its public send() API, even if the client socket has already gone away.
+  const abort = async (reason: DOMException): Promise<void> => {
+    if (controller.signal.aborted) return;
+    stop();
+    controller.abort(reason);
     const post = context;
     try {
-      if (post && post.pending.size > 0) {
-        const ids = [...post.pending];
-        post.pending.clear();
-        if (!post.transport.closed) {
-          const results = await postContext.exit(() =>
-            Promise.allSettled(ids.map((id) =>
-              post.transport.send({ jsonrpc: "2.0", id, error: { code: -32000, message } }),
-            )),
-          );
-          if (!post.transport.closed && results.every((result) => result.status === "fulfilled")) return;
-        }
+      // The SDK owns JSON response and batch correlation. Settle each outstanding request
+      // through its public send() API, even if the client socket has already gone away.
+      if (post && post.pending.size > 0 && !post.transport.closed) {
+        const results = await Promise.allSettled(
+          [...post.pending.values()].map((call) => post.transport.settle(call, reason.message)),
+        );
+        if (!post.transport.closed && results.every((result) => result.status === "fulfilled")) return;
       }
-      if (timedOut && !response.destroyed && !response.writableEnded) {
+      if (reason.name === "TimeoutError" && !response.destroyed && !response.writableEnded) {
         if (response.headersSent) response.destroy();
-        else sendJson(response, request.complete ? 504 : 408, { error: message }, { connection: "close" });
+        else sendHttpError(response, request.complete ? 504 : 408, reason.message, { connection: "close" });
       }
     } finally {
       markInterrupted();
     }
   };
 
+  const expire = () => void abort(new DOMException("POST deadline exceeded", "TimeoutError"));
+  const remainingMs = () => {
+    if (controller.signal.aborted) return 0;
+    const remaining = Math.max(0, deadline - performance.now());
+    if (remaining === 0 && !response.writableFinished) expire();
+    return remaining;
+  };
   const stop = () => {
     clearTimeout(timer);
     response.off("finish", stop);
     response.off("close", onClose);
   };
   const onClose = () => {
-    stop();
-    if (!response.writableFinished && !controller.signal.aborted) void abort(false);
+    if (!response.writableFinished) void abort(new DOMException("POST client disconnected", "AbortError"));
   };
-  const timer = setTimeout(() => {
-    stop();
-    void abort(true);
-  }, timeoutMs);
-  timer.unref();
+  const tick = () => {
+    const remaining = remainingMs();
+    if (remaining > 0) timer = setTimeout(tick, Math.ceil(remaining)).unref();
+  };
+  let timer = setTimeout(tick, timeoutMs).unref();
   response.once("finish", stop);
   response.once("close", onClose);
 
   return {
     signal: controller.signal,
+    remainingMs,
     async serve(transport: BoundedPostTransport, body: unknown): Promise<void> {
-      context = { signal: controller.signal, transport, pending: new Set() };
-      const handled = postContext.run(context, () => transport.handleRequest(request, response, body));
+      if (remainingMs() === 0) return;
+      context = { signal: controller.signal, remainingMs, transport, pending: new Map() };
+      const handled = postContext.run({ post: context }, () => transport.handleRequest(request, response, body));
       await Promise.race([handled, interrupted]);
     },
   };
 };
 
-const readJsonBody = async (request: IncomingMessage, maxBytes: number): Promise<unknown> => {
+const readJsonBody = async (request: IncomingMessage, maxBytes: number, strict: boolean): Promise<unknown> => {
   const length = request.headers["content-length"];
   if (length !== undefined && (!/^\d+$/.test(length) || Number(length) > maxBytes)) {
     throw new RequestError(413, "Request body too large");
@@ -369,7 +462,7 @@ const readJsonBody = async (request: IncomingMessage, maxBytes: number): Promise
   try {
     return JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
-    throw new RequestError(400, "Invalid JSON request body");
+    throw new RequestError(400, strict ? "Invalid JSON" : "Invalid JSON request body");
   }
 };
 
@@ -429,6 +522,9 @@ const resolveConfig = (options: StreamableHttpOptions): ResolvedConfig => {
 
   // Header values arrive trimmed, so compare against the trimmed secret.
   const token = (options.token ?? fromEnv("TOKEN") ?? "").trim();
+  if (token === "" && options.requestProfile === "strict") {
+    throw new Error(`${label("TOKEN")} is required and must not be blank`);
+  }
   if (token === "" && !isLoopbackHost(host)) {
     throw new Error(
       `${label("TOKEN")} is required when binding ${host}; only a loopback bind may run without one`,
@@ -446,7 +542,7 @@ const resolveConfig = (options: StreamableHttpOptions): ResolvedConfig => {
   }
 
   const authority = toAuthority(stripBrackets(host).toLowerCase());
-  const exactHost = options.requestMatching === "exact" ? authority : undefined;
+  const exactHost = options.requestMatching === "exact" || options.requestProfile === "strict" ? authority : undefined;
   const rules: HostRule[] = [];
   if (exactHost === undefined) {
     rules.push({ hostname: canonicalHostname(authority), port: undefined });
@@ -509,6 +605,13 @@ export const createStreamableHttpServer = async (
 ): Promise<StreamableHttpHandle> => {
   const config = resolveConfig(options);
   const { exactHost } = config;
+  const strict = options.requestProfile === "strict";
+  const sendHttpError: SendHttpError = (response, status, message, headers = {}) => {
+    if (!strict) return sendJson(response, status, { error: message }, headers);
+    if (response.headersSent || response.destroyed) return;
+    response.writeHead(status, { ...headers, "content-type": "text/plain; charset=utf-8", connection: "close" });
+    response.end(message);
+  };
   const exactMatching = exactHost !== undefined;
   const path = options.path ?? "/mcp";
   const healthPath = options.healthPath ?? "/healthz";
@@ -639,33 +742,33 @@ export const createStreamableHttpServer = async (
   // While shutting down, drop the connection after the answer so close() is not held
   // open by a keep-alive socket that went idle after its sweep.
   const unavailable = (response: ServerResponse): void =>
-    sendJson(response, 503, { error: "Service unavailable" }, closing ? { connection: "close" } : {});
+    sendHttpError(response, 503, "Service unavailable", closing ? { connection: "close" } : {});
 
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     if (closing) return unavailable(response);
     const host = request.headers.host;
     const hostAllowed = (exactMatching && matchesExactHost(host, exactHost)) || matchesHost(host, config.allowedHosts);
     if (!hostAllowed || !matchesOrigin(request.headers.origin, config.allowedOrigins, exactMatching)) {
-      return sendJson(response, 403, { error: "Forbidden" });
+      return sendHttpError(response, 403, "Forbidden");
     }
     const target = exactMatching ? request.url : originFormPath(request.url);
-    if (!exactMatching && target === undefined) return sendJson(response, 400, { error: "Bad request" });
+    if (!exactMatching && target === undefined) return sendHttpError(response, 400, "Bad request");
     if (request.method === "GET" && target === healthPath) {
-      return sendJson(response, 200, { status: "ok" });
+      return sendJson(response, 200, { status: "ok" }, strict ? { "content-type": "application/json" } : {});
     }
-    if (target !== path) return sendJson(response, 404, { error: "Not found" });
+    if (target !== path) return sendHttpError(response, 404, "Not found");
 
-    if (config.token !== "" && !secretsEqual(bearerOf(request.headers.authorization), config.token)) {
-      return sendJson(response, 401, { error: "Unauthorized" }, { "www-authenticate": "Bearer" });
+    if (config.token !== "" && !secretsEqual(bearerOf(request.headers.authorization, strict), config.token)) {
+      return sendHttpError(response, 401, "Unauthorized", { "www-authenticate": "Bearer" });
     }
     const allowed = stateless ? ["POST"] : ["GET", "POST", "DELETE"];
     if (!allowed.includes(request.method ?? "")) {
-      return sendJson(response, 405, { error: "Method not allowed" }, { allow: allowed.join(", ") });
+      return sendHttpError(response, 405, "Method not allowed", { allow: allowed.join(", ") });
     }
     const activeCall = request.method === "POST";
-    const post = activeCall && postTimeoutMs !== undefined ? watchPost(request, response, postTimeoutMs) : undefined;
-    const body = activeCall ? await readJsonBody(request, maxBody) : undefined;
-    if (post?.signal.aborted) return;
+    const post = activeCall && postTimeoutMs !== undefined ? watchPost(request, response, postTimeoutMs, sendHttpError) : undefined;
+    const body = activeCall ? await readJsonBody(request, maxBody, strict) : undefined;
+    if (post?.remainingMs() === 0) return;
     const serve = (transport: StreamableHTTPServerTransport) => post && transport instanceof BoundedPostTransport
       ? post.serve(transport, body)
       : transport.handleRequest(request, response, body);
@@ -683,9 +786,9 @@ export const createStreamableHttpServer = async (
         if (current) void disposeWhenIdle(current);
       });
       const session = await openWithinCap(post?.signal);
-      if (!session) return post?.signal.aborted ? undefined : unavailable(response);
+      if (!session) return post?.remainingMs() === 0 ? undefined : unavailable(response);
       current = session;
-      if (responseClosed || post?.signal.aborted) {
+      if (responseClosed || post?.remainingMs() === 0) {
         await dispose(session);
         return;
       }
@@ -704,22 +807,22 @@ export const createStreamableHttpServer = async (
 
     const id = request.headers["mcp-session-id"];
     let session = typeof id === "string" ? sessions.get(id) : undefined;
-    if (id !== undefined && !session) return sendJson(response, 404, { error: "Session not found" });
+    if (id !== undefined && !session) return sendHttpError(response, 404, "Session not found");
     let created = false;
     // Set when the client drops before its initialize response is finished, including while
     // createServer() or connect() is still pending. Nobody holds the new session id then.
     let abandoned = false;
     if (!session) {
       if (request.method !== "POST" || !isInitializeRequest(body)) {
-        return sendJson(response, 400, { error: "Initialize a session first" });
+        return sendHttpError(response, 400, "Initialize a session first");
       }
       response.once("close", () => {
         if (!response.writableFinished) abandoned = true;
       });
       session = await openWithinCap(post?.signal);
-      if (!session) return post?.signal.aborted ? undefined : unavailable(response);
+      if (!session) return post?.remainingMs() === 0 ? undefined : unavailable(response);
       created = true;
-      if (abandoned || post?.signal.aborted) {
+      if (abandoned || post?.remainingMs() === 0) {
         await dispose(session);
         return;
       }
@@ -747,7 +850,9 @@ export const createStreamableHttpServer = async (
   const listener: NodeHttpServer = createServer((request, response) => {
     void handle(request, response).catch((error: unknown) => {
       if (error instanceof RequestError) {
-        sendJson(response, error.status, { error: error.message });
+        sendHttpError(response, error.status, error.message);
+      } else if (strict) {
+        sendHttpError(response, 500, "Internal server error");
       } else {
         sendRpcError(response, 500, "Internal server error");
       }
