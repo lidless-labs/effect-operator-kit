@@ -2,10 +2,12 @@
 // content-guard: allow secret/bearer-token file
 import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
+import { once } from "node:events";
 import dns from "node:dns";
 import { hostname as osHostname, networkInterfaces } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { z } from "zod";
@@ -430,6 +432,68 @@ describe("Host and Origin checks", () => {
   });
 });
 
+describe("exact request matching", () => {
+  it.each([false, true])("checks the configured Host and resolved address (exact=%s)", async (exact) => {
+    // Resolve a fixture name to a non-alias address on loopback without using DNS.
+    const name = "operator.test";
+    const address = "127.0.0.2";
+    const lookup = vi.spyOn(dns, "lookup").mockImplementation(((
+      _host: string,
+      _options: dns.LookupAllOptions,
+      callback: (error: null, addresses: dns.LookupAddress[]) => void,
+    ) => {
+      callback(null, [{ address, family: 4 }]);
+    }) as typeof dns.lookup);
+    let handle: StreamableHttpHandle;
+    try {
+      handle = await start({ host: name, requestMatching: exact ? "exact" : undefined });
+    } finally {
+      lookup.mockRestore();
+    }
+    const health = (host: string) => raw(handle, { path: "/healthz", address, headers: { host } });
+    for (const host of ["OPERATOR.TEST:1234", "localhost", "[::1]", "127.0.0.1"]) {
+      expect((await health(host)).status, host).toBe(200);
+    }
+    expect((await health("unrelated.test")).status).toBe(403);
+    expect((await health(address)).status).toBe(exact ? 403 : 200);
+    expect(new URL(handle.url).hostname).toBe(exact ? name : address);
+  });
+
+  it.each([false, true])("checks Origin and raw routes (exact=%s)", async (exact) => {
+    const handle = await start({ requestMatching: exact ? "exact" : undefined });
+    for (const origin of ["http://127.0.0.1", "http://localhost", "https://[::1]:8443"]) {
+      expect((await raw(handle, { path: "/healthz", headers: { origin } })).status, origin).toBe(200);
+    }
+    for (const origin of ["https://operator.test", "http://localhost/"]) {
+      expect((await raw(handle, { path: "/healthz", headers: { origin } })).status, origin).toBe(403);
+    }
+    const otherLoopback = await raw(handle, { path: "/healthz", headers: { origin: "http://127.0.0.2" } });
+    expect(otherLoopback.status).toBe(exact ? 403 : 200);
+    for (const path of ["/healthz?sample=1", "/sample/../healthz"]) {
+      expect((await raw(handle, { path })).status, path).toBe(exact ? 404 : 200);
+    }
+    const post = (path: string) => raw(handle, { method: "POST", path, headers: jsonHeaders, body: initializeBody });
+    expect((await post("/mcp?sample=1")).status).toBe(exact ? 404 : 200);
+    expect((await post("/mcp")).status).toBe(200);
+    const tokenless = await raw(handle);
+    expect(tokenless.status).toBe(401);
+    expect(tokenless.headers["www-authenticate"]).toBe("Bearer");
+  });
+
+  it("honors explicit Host and Origin allowlists in exact mode", async () => {
+    const handle = await start({
+      requestMatching: "exact",
+      allowedHosts: ["operator.test:8443"],
+      allowedOrigins: ["https://client.test"],
+    });
+    const health = (host: string, origin: string) =>
+      raw(handle, { path: "/healthz", headers: { host, origin } });
+    expect((await health("operator.test:8443", "https://client.test")).status).toBe(200);
+    expect((await health("operator.test:9443", "https://client.test")).status).toBe(403);
+    expect((await health("operator.test:8443", "https://client.test:8443")).status).toBe(403);
+  });
+});
+
 describe("request body", () => {
   it("answers 413 for a Content-Length over the cap", async () => {
     const handle = await start({ maxBodyBytes: 1024 });
@@ -586,6 +650,100 @@ describe("sessions", () => {
     stream.destroy();
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(closed).toBe(1);
+  });
+
+  it("expires an open SSE stream after its active POST finishes when opted in", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const disposed = vi.fn();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const toolEntered = new Promise<void>((resolve) => { entered = resolve; });
+    let handle: StreamableHttpHandle | undefined;
+    try {
+      handle = await start({
+        sessionIdleMs: 100,
+        expireIdleSessionsWithOpenStreams: true,
+        createServer: () => {
+          const server = makeServer();
+          server.tool("slow", "Wait", {}, async () => {
+            entered();
+            await gate;
+            return { content: [{ type: "text", text: "done" }] };
+          });
+          return { server, dispose: disposed };
+        },
+      });
+      const init = await raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
+      const sessionId = sessionIdOf(init);
+      const headers = { ...jsonHeaders, "mcp-session-id": sessionId };
+      const stream = httpRequest(handle.url, { headers: { ...headers, accept: "text/event-stream" } });
+      const streamReady = once(stream, "response");
+      stream.end();
+      const [response] = await streamReady;
+      response.resume();
+      expect(response.statusCode).toBe(200);
+      const onEnd = vi.fn();
+      response.once("end", onEnd);
+
+      const call = raw(handle, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow", arguments: {} } }),
+      });
+      await toolEntered;
+      await vi.advanceTimersByTimeAsync(300);
+      expect(disposed).not.toHaveBeenCalled();
+      expect(onEnd).not.toHaveBeenCalled();
+      release();
+      expect((await call).body).toContain("done");
+
+      const ended = once(response, "end");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(disposed).toHaveBeenCalledTimes(1);
+      await ended;
+      expect((await raw(handle, { headers: { ...headers, accept: "text/event-stream" } })).status).toBe(404);
+    } finally {
+      release();
+      await handle?.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("starts a fresh opted-in idle period when the SSE handler finishes on disconnect", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    const handled = vi.spyOn(StreamableHTTPServerTransport.prototype, "handleRequest");
+    const disposed = vi.fn();
+    let handle: StreamableHttpHandle | undefined;
+    try {
+      handle = await start({
+        sessionIdleMs: 100,
+        expireIdleSessionsWithOpenStreams: true,
+        createServer: () => ({ server: makeServer(), dispose: disposed }),
+      });
+      const init = await raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
+      const stream = httpRequest(handle.url, {
+        headers: { ...auth, accept: "text/event-stream", "mcp-session-id": sessionIdOf(init) },
+      });
+      const streamReady = once(stream, "response");
+      stream.end();
+      const [response] = await streamReady;
+      expect(response.statusCode).toBe(200);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(disposed).not.toHaveBeenCalled();
+      expect(handled).toHaveBeenCalledTimes(2);
+      const streamHandled = handled.mock.results[1]!.value;
+      stream.destroy();
+      await streamHandled;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(disposed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(disposed).toHaveBeenCalledTimes(1);
+    } finally {
+      await handle?.close();
+      handled.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("disposes open sessions on close and then refuses requests", async () => {
