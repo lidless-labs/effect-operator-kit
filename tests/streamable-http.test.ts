@@ -14,6 +14,7 @@ import { z } from "zod";
 import {
   DEFAULT_MAX_BODY_BYTES,
   createStreamableHttpServer,
+  getStreamableHttpPostBudget,
   getStreamableHttpPostSignal,
   isLoopbackHost,
   secretsEqual,
@@ -1445,6 +1446,176 @@ describe.each([false, true])("POST lifetime (stateless: %s)", (stateless) => {
       { id: 0, error: { message: "POST deadline exceeded" } },
       { id: "done", result: {} },
     ]);
+  });
+});
+
+describe("explicit POST cancellation", () => {
+  it.each([0, 7])("settles request %s and preserves its batch and another POST", async (id) => {
+    const entered = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<AbortSignal>();
+    const release = Promise.withResolvers<void>();
+    const independentEntered = Promise.withResolvers<void>();
+    const finishIndependent = Promise.withResolvers<void>();
+    const completed = { content: [{ type: "text" as const, text: "done" }] };
+    const handle = await start({
+      postTimeoutMs: 1_000,
+      createServer: () => {
+        const server = makeServer();
+        server.tool("wait", "Wait", {}, async (_args, extra) => {
+          const signal = getStreamableHttpPostBudget()?.signal ?? extra.signal;
+          signal.addEventListener("abort", () => cancelled.resolve(signal), { once: true });
+          entered.resolve();
+          await release.promise;
+          return completed;
+        });
+        server.tool("independent", "Wait independently", {}, async (_args, extra) => {
+          const signal = getStreamableHttpPostBudget()?.signal ?? extra.signal;
+          independentEntered.resolve();
+          await finishIndependent.promise;
+          signal.throwIfAborted();
+          return completed;
+        });
+        return server;
+      },
+    });
+    const init = await raw(handle, { method: "POST", headers: jsonHeaders, body: initializeBody });
+    const headers = { ...jsonHeaders, "mcp-session-id": sessionIdOf(init) };
+    const post = (body: unknown) => raw(handle, { method: "POST", headers, body: JSON.stringify(body) });
+    const call = (id: number, name: string) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name } });
+    const original = post([call(id, "wait"), { jsonrpc: "2.0", id: "ping", method: "ping" }]);
+    try {
+      await entered.promise;
+      const independent = post(call(2, "independent"));
+      await independentEntered.promise;
+      expect((await post({
+        jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id },
+      })).status).toBe(202);
+      const response = await original;
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toEqual([
+        { jsonrpc: "2.0", id, error: { code: -32000, message: "Request cancelled" } },
+        { jsonrpc: "2.0", id: "ping", result: {} },
+      ]);
+      expect((await cancelled.promise).reason.name).toBe("AbortError");
+      release.resolve();
+      finishIndependent.resolve();
+      expect(JSON.parse((await independent).body)).toEqual({ jsonrpc: "2.0", id: 2, result: completed });
+    } finally {
+      release.resolve();
+      finishIndependent.resolve();
+    }
+  });
+});
+
+describe("elapsed POST budget", () => {
+  it("shares one budget across two individually short operations", async () => {
+    const remaining: (number | undefined)[] = [];
+    const handle = await start({
+      stateless: true,
+      postTimeoutMs: 300,
+      createServer: () => {
+        const server = makeServer();
+        server.tool("sequence", "Two asynchronous operations", {}, async () => {
+          const budget = getStreamableHttpPostBudget();
+          const operation = async () => {
+            remaining.push(budget?.remainingMs());
+            await new Promise<void>((resolve) => setTimeout(resolve, 175));
+            budget?.signal.throwIfAborted();
+          };
+          await operation();
+          await operation();
+          return { content: [] };
+        });
+        return server;
+      },
+    });
+    const response = await raw(handle, {
+      method: "POST", headers: jsonHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "tools/call", params: { name: "sequence" } }),
+    });
+    expect(remaining).toEqual([expect.any(Number), expect.any(Number)]);
+    expect(remaining[1]!).toBeLessThan(remaining[0]!);
+    expect(remaining[1]!).toBeGreaterThan(0);
+    expect(JSON.parse(response.body)).toMatchObject({ id: 0, error: { message: "POST deadline exceeded" } });
+  });
+
+  it.each([
+    ["handler", 500],
+    ["serialization", 501],
+  ] as const)("rejects completion during %s when %d ms has elapsed", async (phase, elapsed) => {
+    let now = 10_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      const handle = await start({
+        stateless: true,
+        postTimeoutMs: 500,
+        createServer: () => {
+          const server = makeServer();
+          server.tool("complete", "Complete around expiry", {}, async () => {
+            if (phase === "handler") now += elapsed;
+            return {
+              content: [{ type: "text", text: "done" }],
+              toJSON() {
+                if (phase === "serialization") now += elapsed;
+                return { content: this.content };
+              },
+            };
+          });
+          return server;
+        },
+      });
+      const response = await raw(handle, {
+        method: "POST", headers: jsonHeaders,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "complete" } }),
+      });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body)).toMatchObject({ id: 1, error: { message: "POST deadline exceeded" } });
+    } finally {
+      clock.mockRestore();
+    }
+  });
+});
+
+describe("strict HTTP request profile", () => {
+  it("requires a token on loopback", async () => {
+    await expect(start({ requestProfile: "strict", token: "" })).rejects.toThrow(/token.*required/i);
+    expect((await start({ token: "" })).port).toBeGreaterThan(0);
+  });
+
+  it("uses exact paths, strict bearer parsing and plain HTTP errors while preserving SDK replies", async () => {
+    const strict = await start({ requestProfile: "strict" });
+    const defaults = await start();
+    const fetchInit = (handle: StreamableHttpHandle, authorization: string, path = "/mcp") =>
+      raw(handle, { method: "POST", path, body: initializeBody, headers: { ...jsonHeaders, authorization } });
+    const unauthorized = await fetchInit(strict, `Bearer  ${TOKEN}`);
+    expect(unauthorized).toMatchObject({
+      status: 401, body: "Unauthorized",
+      headers: { "www-authenticate": "Bearer", "content-type": "text/plain; charset=utf-8", connection: "close" },
+    });
+    expect(await fetchInit(defaults, `Bearer  ${TOKEN}`, "/mcp?query=1")).toMatchObject({ status: 200 });
+    expect(await fetchInit(strict, auth.authorization, "/mcp?query=1")).toMatchObject({ status: 404, body: "Not found" });
+    expect(await raw(strict, { path: "/healthz" })).toMatchObject({
+      status: 200, body: '{"status":"ok"}', headers: { "content-type": "application/json" },
+    });
+    expect(await raw(strict, { path: "/healthz?query=1" })).toMatchObject({ status: 404, body: "Not found" });
+    expect(await raw(strict, { method: "PUT", headers: auth })).toMatchObject({
+      status: 405, body: "Method not allowed", headers: { allow: "GET, POST, DELETE" },
+    });
+    expect(await raw(strict, { method: "POST", headers: jsonHeaders, body: "{" })).toMatchObject({
+      status: 400, body: "Invalid JSON", headers: { "content-type": "text/plain; charset=utf-8" },
+    });
+    const initialized = await fetchInit(strict, `bEaReR ${TOKEN}`);
+    expect(initialized.status).toBe(200);
+    expect(JSON.parse(initialized.body)).toMatchObject({ jsonrpc: "2.0", id: 1, result: {} });
+    const invalid = await raw(strict, {
+      method: "POST", headers: { ...jsonHeaders, accept: "application/json", "mcp-session-id": sessionIdOf(initialized) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+    });
+    expect(invalid.status).toBe(406);
+    expect(JSON.parse(invalid.body)).toMatchObject({ jsonrpc: "2.0", error: { code: -32000 } });
+    expect(await raw(defaults, { method: "POST", headers: jsonHeaders, body: "{" })).toMatchObject({
+      status: 400, body: '{"error":"Invalid JSON request body"}', headers: { "content-type": "application/json; charset=utf-8" },
+    });
   });
 });
 
