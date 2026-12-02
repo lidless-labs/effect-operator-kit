@@ -6,7 +6,7 @@
 
 Consumers pin this library as a Git dependency. For 0.3.1, use `github:lidless-labs/effect-operator-kit#v0.3.1` as the value of `@lidless-labs/effect-operator-kit` in your app's dependencies. The `prepare` script builds the ESM files and TypeScript declarations on Git install. See the [package manifest](package.json) and [0.3.0 migration guide](MIGRATION.md).
 
-The package declares Effect `^3.21.4` as a peer dependency. The Streamable HTTP entry point also needs `@modelcontextprotocol/sdk` `^1.32.1`, an optional peer for consumers of the main entry point. The build targets Node.js 20 and CI uses Node.js 24. The manifest has no Node.js `engines` field. See the [build config](tsup.config.ts) and [CI workflow](.github/workflows/ci.yml).
+The package declares Effect `^3.21.4` as a peer dependency. The Streamable HTTP entry point requires `@modelcontextprotocol/sdk` `^1.32.1`. The package declares it as an optional peer dependency, so consumers using only the main entry point do not need it. The build targets Node.js 20 and CI uses Node.js 24. The manifest has no Node.js `engines` field. See the [build config](tsup.config.ts) and [CI workflow](.github/workflows/ci.yml).
 
 ## Public API
 
